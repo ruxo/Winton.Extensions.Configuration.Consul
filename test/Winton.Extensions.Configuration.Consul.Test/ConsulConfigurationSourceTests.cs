@@ -1,81 +1,77 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 using Consul;
-using FluentAssertions;
 using Winton.Extensions.Configuration.Consul.Parsers;
-using Xunit;
 
-namespace Winton.Extensions.Configuration.Consul
+namespace Winton.Extensions.Configuration.Consul;
+
+public class ConsulConfigurationSourceTests
 {
-    public class ConsulConfigurationSourceTests
+    public sealed class Constructor : ConsulConfigurationSourceTests
     {
-        public sealed class Constructor : ConsulConfigurationSourceTests
+        [Test]
+        public async Task ShouldHaveJsonConfigurationParserByDefault()
         {
-            [Fact]
-            private void ShouldHaveJsonConfigurationParserByDefault()
-            {
-                var source = new ConsulConfigurationSource("Key");
+            var source = new ConsulConfigurationSource("Key");
 
-                source.Parser.Should().BeOfType<JsonConfigurationParser>();
-            }
+            await Assert.That(source.Parser).IsTypeOf<JsonConfigurationParser>();
+        }
 
-            [Fact]
-            private void ShouldSetKey()
-            {
-                var source = new ConsulConfigurationSource("Key");
+        [Test]
+        public async Task ShouldSetKey()
+        {
+            var source = new ConsulConfigurationSource("Key");
 
-                source.Key.Should().Be("Key");
-            }
+            await Assert.That(source.Key).IsEqualTo("Key");
+        }
 
-            [Fact]
-            private void ShouldSetKeyToRemoveToKeyByDefault()
-            {
-                var source = new ConsulConfigurationSource("Key");
+        [Test]
+        public async Task ShouldSetKeyToRemoveToKeyByDefault()
+        {
+            var source = new ConsulConfigurationSource("Key");
 
-                source.KeyToRemove.Should().Be("Key");
-            }
+            await Assert.That(source.KeyToRemove).IsEqualTo("Key");
+        }
 
-            [Fact]
-            private void ShouldSetOptionalToFalseByDefault()
-            {
-                var source = new ConsulConfigurationSource("Key");
+        [Test]
+        public async Task ShouldSetOptionalToFalseByDefault()
+        {
+            var source = new ConsulConfigurationSource("Key");
 
-                source.Optional.Should().BeFalse();
-            }
+            await Assert.That(source.Optional).IsFalse();
+        }
 
-            [Fact]
-            private void ShouldSetReloadOnChangeToFalseByDefault()
-            {
-                var source = new ConsulConfigurationSource("Key");
+        [Test]
+        public async Task ShouldSetReloadOnChangeToFalseByDefault()
+        {
+            var source = new ConsulConfigurationSource("Key");
 
-                source.ReloadOnChange.Should().BeFalse();
-            }
+            await Assert.That(source.ReloadOnChange).IsFalse();
+        }
 
-            [Theory]
-            [InlineData(null)]
-            [InlineData("")]
-            [InlineData("   ")]
-            private void ShouldThrowIfKeyIsInvalid(string key)
-            {
-                // ReSharper disable once ObjectCreationAsStatement
-                Action constructing = () => new ConsulConfigurationSource(key);
+        [Test]
+        [Arguments(null)]
+        [Arguments("")]
+        [Arguments("   ")]
+        public async Task ShouldThrowIfKeyIsInvalid(string? key)
+        {
+            await Assert.That(() => new ConsulConfigurationSource(key!))
+                .Throws<ArgumentNullException>()
+                .WithMessageContaining("key");
+        }
 
-                constructing.Should().Throw<ArgumentNullException>().And.Message.Should().Contain("key");
-            }
+        [Test]
+        public async Task ShouldSetDefaultConvertConsulKVPairToConfigStrategy()
+        {
+            var source = new ConsulConfigurationSource("Key");
+            var consulKVPair = new KVPair("key") { Value = Encoding.UTF8.GetBytes("{\"a\": \"b\", \"c\": \"d\"}") };
 
-            [Fact]
-            private void ShoulSetDefaultConvertConsulKVPairToConfigStrategy()
-            {
-                var source = new ConsulConfigurationSource("Key");
+            var result = source.ConvertConsulKVPairToConfig(consulKVPair);
 
-                var consulKVPair = new KVPair("key") { Value = Encoding.UTF8.GetBytes("{\"a\": \"b\", \"c\": \"d\"}") };
-
-                var result = source.ConvertConsulKVPairToConfig(consulKVPair);
-                result.Should()
-                    .BeEquivalentTo(new Dictionary<string, string> { { "key:a", "b" }, { "key:c", "d" } });
-            }
+            await Assert.That(result)
+                .IsEquivalentTo(new Dictionary<string, string> { { "key:a", "b" }, { "key:c", "d" } });
         }
     }
 }

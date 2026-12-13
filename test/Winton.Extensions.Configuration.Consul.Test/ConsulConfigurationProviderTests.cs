@@ -7,760 +7,553 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Consul;
-using FluentAssertions;
-using Moq;
+using TUnit.Mocks;
 using Winton.Extensions.Configuration.Consul.Parsers;
-using Xunit;
-using Range = Moq.Range;
+using static TUnit.Mocks.Arguments.Arg;
 
-namespace Winton.Extensions.Configuration.Consul
+namespace Winton.Extensions.Configuration.Consul;
+
+public class ConsulConfigurationProviderTests
 {
-    public class ConsulConfigurationProviderTests
+    private readonly Mock<IKVEndpoint> _kvEndpoint;
+    private readonly Mock<IConfigurationParser> _parser;
+    private readonly ConsulConfigurationProvider _provider;
+    private readonly IConsulConfigurationSource _source;
+    private readonly List<QueryOptions> _queryOptions = [];
+    private readonly System.Threading.Lock _queryOptionsLock = new();
+
+    public ConsulConfigurationProviderTests()
     {
-        private readonly Mock<IKVEndpoint> _kvEndpoint;
-        private readonly Mock<IConfigurationParser> _parser;
-        private readonly ConsulConfigurationProvider _provider;
-        private readonly IConsulConfigurationSource _source;
-
-        public ConsulConfigurationProviderTests()
+        _kvEndpoint = IKVEndpoint.Mock(MockBehavior.Strict);
+        var consulClient = IConsulClient.Mock(MockBehavior.Strict);
+        consulClient.KV.Returns(_kvEndpoint.Object);
+        consulClient.Dispose().Returns();
+        var consulClientFactory = IConsulClientFactory.Mock(MockBehavior.Strict);
+        consulClientFactory.Create().Returns(consulClient.Object);
+        _parser = IConfigurationParser.Mock(MockBehavior.Strict);
+        _source = new ConsulConfigurationSource("Test")
         {
-            _kvEndpoint = new Mock<IKVEndpoint>(MockBehavior.Strict);
-            var consulClient = new Mock<IConsulClient>(MockBehavior.Strict);
-            consulClient
-                .Setup(cc => cc.KV)
-                .Returns(_kvEndpoint.Object);
-            consulClient
-                .Setup(cc => cc.Dispose());
-            var consulClientFactory = new Mock<IConsulClientFactory>(MockBehavior.Strict);
-            consulClientFactory
-                .Setup(ccf => ccf.Create())
-                .Returns(consulClient.Object);
-            _parser = new Mock<IConfigurationParser>(MockBehavior.Strict);
-            _source = new ConsulConfigurationSource("Test")
+            Parser = _parser.Object
+        };
+        _provider = new ConsulConfigurationProvider(_source, consulClientFactory.Object);
+    }
+
+    [After(Test)]
+    public void StopPolling() => _provider.Dispose();
+
+    private static Task<QueryResult<KVPair[]>> Result(
+        HttpStatusCode statusCode,
+        ulong lastIndex = 0,
+        KVPair[]? response = null) =>
+        Task.FromResult(new QueryResult<KVPair[]> { StatusCode = statusCode, LastIndex = lastIndex, Response = response! });
+
+    private static KVPair[] OneByteValue(string key = "Test") => [new KVPair(key) { Value = [1] }];
+
+    private static Task<QueryResult<KVPair[]>> NeverCompletes() => new TaskCompletionSource<QueryResult<KVPair[]>>().Task;
+
+    private (ulong WaitIndex, TimeSpan? WaitTime) Options(ulong waitIndex) => (waitIndex, _source.PollWaitTime);
+
+    private IEnumerable<(ulong WaitIndex, TimeSpan? WaitTime)> RecordedOptions()
+    {
+        lock (_queryOptionsLock)
+        {
+            return _queryOptions.Select(o => (o.WaitIndex, o.WaitTime)).ToList();
+        }
+    }
+
+    /// <summary>
+    ///     Answers each call to <c>KV.List("Test", …)</c> with <paramref name="respond" />, after recording its query options.
+    /// </summary>
+    private void SetupKvList(Func<QueryOptions, CancellationToken, Task<QueryResult<KVPair[]>>> respond) =>
+        _kvEndpoint
+            .List("Test", Any<QueryOptions>(), Any<CancellationToken>())
+            .ReturnsAsync((string _, QueryOptions options, CancellationToken token) =>
             {
-                Parser = _parser.Object
+                lock (_queryOptionsLock)
+                {
+                    _queryOptions.Add(options);
+                }
+
+                return respond(options, token);
+            });
+
+    /// <summary>
+    ///     Answers the calls to <c>KV.List("Test", …)</c> with <paramref name="responses" /> in order.
+    ///     Once they are used up, it completes <paramref name="exhausted" /> and answers with a task that never completes,
+    ///     which parks the polling loop.
+    /// </summary>
+    private void SetupKvListSequence(
+        TaskCompletionSource<bool> exhausted,
+        params Func<Task<QueryResult<KVPair[]>>>[] responses)
+    {
+        var next = 0;
+        SetupKvList((_, _) =>
+        {
+            var index = Interlocked.Increment(ref next) - 1;
+            if (index < responses.Length)
+            {
+                return responses[index]();
+            }
+
+            exhausted.TrySetResult(true);
+            return NeverCompletes();
+        });
+    }
+
+    private void VerifyKvListCalled(Times times) =>
+        _kvEndpoint.List("Test", Any<QueryOptions>(), Any<CancellationToken>()).WasCalled(times);
+
+    public sealed class Constructor : ConsulConfigurationProviderTests
+    {
+        [Test]
+        public async Task ShouldThrowIfParserIsNull()
+        {
+            var source = new ConsulConfigurationSource("Test")
+            {
+                Parser = null!
             };
-            _provider = new ConsulConfigurationProvider(
-                _source,
-                consulClientFactory.Object);
+
+            await Assert.That(() => new ConsulConfigurationProvider(source, IConsulClientFactory.Mock().Object))
+                .Throws<ArgumentNullException>()
+                .WithMessageContaining(nameof(IConsulConfigurationSource.Parser));
         }
+    }
 
-        public sealed class Constructor : ConsulConfigurationProviderTests
+    public sealed class Dispose : ConsulConfigurationProviderTests
+    {
+        [Test]
+        public async Task ShouldCancelPollingTaskWhenReloading()
         {
-            [Fact]
-            public void ShouldThrowIfParserIsNull()
+            var expectedKvCalls = 0;
+            var pollingCancelled = new TaskCompletionSource<bool>();
+
+            _source.ReloadOnChange = true;
+            _source.Optional = true;
+            SetupKvList((_, token) =>
             {
-                var source = new ConsulConfigurationSource("Test")
+                if (!pollingCancelled.Task.IsCompleted)
                 {
-                    Parser = null!
-                };
-
-                // ReSharper disable once ObjectCreationAsStatement
-                Action constructing =
-                    () =>
-                        new ConsulConfigurationProvider(source, new Mock<IConsulClientFactory>().Object);
-
-                constructing
-                    .Should()
-                    .Throw<ArgumentNullException>()
-                    .And.Message.Should().Contain(nameof(IConsulConfigurationSource.Parser));
-            }
-        }
-
-        public sealed class Dispose : ConsulConfigurationProviderTests
-        {
-            [Fact]
-            private async Task ShouldCancelPollingTaskWhenReloading()
-            {
-                var expectedKvCalls = 0;
-                var pollingCancelled = new TaskCompletionSource<bool>();
-
-                _source.ReloadOnChange = true;
-                _source.Optional = true;
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .Callback<string, QueryOptions, CancellationToken>(
-                        (_, __, token) =>
-                        {
-                            if (pollingCancelled.Task.IsCompleted)
-                            {
-                                return;
-                            }
-
-                            expectedKvCalls++;
-                            if (token.CanBeCanceled)
-                            {
-                                token.Register(() => pollingCancelled.TrySetResult(true));
-                            }
-                        })
-                    .Returns<string, QueryOptions, CancellationToken>(
-                        (_, __, token) =>
-                            token.IsCancellationRequested
-                                ? Task.FromCanceled<QueryResult<KVPair[]>>(token)
-                                : Task.Delay(5).ContinueWith(t => new QueryResult<KVPair[]> { StatusCode = HttpStatusCode.OK }));
-
-                _provider.Load();
-
-                // allow polling loop to spin up
-                await Task.Delay(25);
-
-                _provider.Dispose();
-
-                await pollingCancelled.Task;
-
-                // It's possible that one additional call to KV List endpoint is made depending on when the loop is interrupted.
-                _kvEndpoint.Verify(
-                    kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()),
-                    Times.Between(expectedKvCalls, expectedKvCalls + 1, Range.Inclusive));
-            }
-
-            [Fact]
-            private void ShouldNotThrowOnMultipleDisposeCalls()
-            {
-                _source.ReloadOnChange = true;
-                _source.Optional = true;
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(new QueryResult<KVPair[]> { StatusCode = HttpStatusCode.OK });
-
-                _provider.Load();
-                _provider.Dispose();
-
-                var secondDispose = _provider.Invoking(p => p.Dispose());
-
-                secondDispose.Should().NotThrow();
-            }
-        }
-
-        public sealed class DoNotReloadOnChange : ConsulConfigurationProviderTests
-        {
-            public DoNotReloadOnChange()
-            {
-                _source.ReloadOnChange = false;
-            }
-
-            [Fact]
-            private void ShouldCallLoadExceptionWhenConsulReturnsBadRequest()
-            {
-                var calledOnLoadException = false;
-                _source.OnLoadException = ctx =>
-                {
-                    ctx.Ignore = true;
-                    calledOnLoadException = true;
-                };
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(
-                        new QueryResult<KVPair[]>
-                        {
-                            StatusCode = HttpStatusCode.BadRequest
-                        });
-
-                _provider.Load();
-
-                calledOnLoadException.Should().BeTrue();
-            }
-
-            [Fact]
-            private void ShouldCallOnLoadExceptionActionWhenLoadingThrows()
-            {
-                var calledOnLoadException = false;
-
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ThrowsAsync(new Exception());
-                _source.OnLoadException = ctx =>
-                {
-                    ctx.Ignore = true;
-                    calledOnLoadException = true;
-                };
-
-                _provider.Load();
-
-                calledOnLoadException.Should().BeTrue();
-            }
-
-            [Fact]
-            private void ShouldHaveEmptyDataWhenConfigDoesNotExistAndIsOptional()
-            {
-                _source.Optional = true;
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(new QueryResult<KVPair[]> { StatusCode = HttpStatusCode.NotFound });
-
-                _provider.Load();
-
-                _provider.GetChildKeys(Enumerable.Empty<string>(), string.Empty).Should().BeEmpty();
-            }
-
-            [Fact]
-            private void ShouldNotMakeABlockingCall()
-            {
-                var allQueryOptions = new List<QueryOptions>();
-                _parser
-                    .Setup(cp => cp.Parse(It.IsAny<MemoryStream>()))
-                    .Returns(new Dictionary<string, string> { { "Key", "Value" } });
-                _kvEndpoint
-                    .Setup(
-                        kv =>
-                            kv.List(
-                                "Test",
-                                It.IsAny<QueryOptions>(),
-                                It.IsAny<CancellationToken>()))
-                    .Callback<string, QueryOptions, CancellationToken>(
-                        (_, options, __) => allQueryOptions.Add(options))
-                    .ReturnsAsync(
-                        new QueryResult<KVPair[]>
-                        {
-                            LastIndex = 1234,
-                            Response = new[]
-                            {
-                                new KVPair("Test") { Value = new List<byte> { 1 }.ToArray() }
-                            },
-                            StatusCode = HttpStatusCode.OK
-                        });
-
-                _provider.Load();
-                _provider.Load();
-
-                allQueryOptions
-                    .Should()
-                    .NotBeEmpty()
-                    .And
-                    .AllBeEquivalentTo(new QueryOptions { WaitIndex = 0, WaitTime = _source.PollWaitTime });
-            }
-
-            [Fact]
-            private void ShouldNotThrowExceptionIfOnLoadExceptionIsSetToIgnore()
-            {
-                _source.OnLoadException = ctx => ctx.Ignore = true;
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ThrowsAsync(new Exception("Failed to load from Consul agent"));
-
-                Action loading = () => _provider.Load();
-
-                loading.Should().NotThrow();
-            }
-
-            [Fact]
-            private void ShouldReloadWhenNotPolling()
-            {
-                _source.Optional = true;
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(new QueryResult<KVPair[]> { StatusCode = HttpStatusCode.NotFound });
-
-                _provider.Load();
-                _provider.Load();
-
-                _kvEndpoint.Verify(
-                    kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()),
-                    Times.Exactly(2));
-            }
-
-            [Fact]
-            private void ShouldSetData()
-            {
-                _parser
-                    .Setup(cp => cp.Parse(It.IsAny<MemoryStream>()))
-                    .Returns(new Dictionary<string, string> { { "Key", "Value" } });
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(
-                        new QueryResult<KVPair[]>
-                        {
-                            Response = new[]
-                            {
-                                new KVPair("Test") { Value = new List<byte> { 1 }.ToArray() }
-                            },
-                            StatusCode = HttpStatusCode.OK
-                        });
-
-                _provider.Load();
-
-                _provider.TryGet("Key", out var value);
-                value.Should().Be("Value");
-            }
-
-            [Fact]
-            private void ShouldSetLoadExceptionContextWhenExceptionDuringLoad()
-            {
-                ConsulLoadExceptionContext? exceptionContext = null;
-                var exception = new Exception("Failed to load from Consul agent");
-
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ThrowsAsync(exception);
-                _source.OnLoadException = ctx =>
-                {
-                    ctx.Ignore = true;
-                    exceptionContext = ctx;
-                };
-
-                _provider.Load();
-
-                exceptionContext
-                    .Should()
-                    .BeEquivalentTo(new ConsulLoadExceptionContext(_source, exception) { Ignore = true });
-            }
-
-            [Fact]
-            private void ShouldThrowExceptionIfNotIgnoredByClient()
-            {
-                _source.OnLoadException = ctx => ctx.Ignore = false;
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ThrowsAsync(new Exception("Error"));
-
-                var loading = _provider.Invoking(p => p.Load());
-
-                loading.Should().Throw<Exception>().WithMessage("Error");
-            }
-
-            [Fact]
-            private void ShouldThrowWhenConfigDoesNotExistAndIsNotOptional()
-            {
-                _source.Optional = false;
-                _source.OnLoadException = ctx => ctx.Ignore = false;
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(new QueryResult<KVPair[]> { StatusCode = HttpStatusCode.NotFound });
-
-                var loading = _provider.Invoking(p => p.Load());
-                loading
-                    .Should()
-                    .Throw<Exception>()
-                    .WithMessage("The configuration for key Test was not found and is not optional.");
-            }
-        }
-
-        public sealed class ReloadOnChange : ConsulConfigurationProviderTests
-        {
-            public ReloadOnChange()
-            {
-                _source.ReloadOnChange = true;
-            }
-
-            [Fact]
-            private async Task ShouldCallOnWatchExceptionWithCountOfConsecutiveFailures()
-            {
-                var exceptionContexts = new List<ConsulWatchExceptionContext>();
-                _source.Optional = true;
-                _source.OnWatchException = ctx =>
-                {
-                    exceptionContexts.Add(ctx);
-                    return TimeSpan.Zero;
-                };
-
-                var pollingCompleted = new TaskCompletionSource<bool>();
-
-                var exception1 = new Exception("Error during watch 1.");
-                var exception2 = new Exception("Error during watch 2.");
-                _kvEndpoint
-                    .SetupSequence(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(new QueryResult<KVPair[]> { LastIndex = 13, StatusCode = HttpStatusCode.OK })
-                    .ThrowsAsync(exception1)
-                    .ThrowsAsync(exception2)
-                    .Returns(
-                        () =>
-                        {
-                            pollingCompleted.SetResult(true);
-                            return new TaskCompletionSource<QueryResult<KVPair[]>>().Task;
-                        });
-
-                _provider.Load();
-
-                await pollingCompleted.Task;
-
-                exceptionContexts
-                    .Should()
-                    .BeEquivalentTo(
-                        new List<ConsulWatchExceptionContext>
-                        {
-                            new ConsulWatchExceptionContext(exception1, 1, _source),
-                            new ConsulWatchExceptionContext(exception2, 2, _source)
-                        });
-            }
-
-            [Fact]
-            private async Task ShouldNotOverwriteNonOptionalConfigIfDoesNotExist()
-            {
-                var pollingCompleted = new TaskCompletionSource<bool>();
-                _source.Optional = false;
-                _kvEndpoint
-                    .SetupSequence(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(
-                        new QueryResult<KVPair[]>
-                        {
-                            Response = new[]
-                            {
-                                new KVPair("Test") { Value = new List<byte> { 1 }.ToArray() }
-                            },
-                            StatusCode = HttpStatusCode.OK
-                        })
-                    .ReturnsAsync(new QueryResult<KVPair[]> { StatusCode = HttpStatusCode.NotFound })
-                    .Returns(
-                        () =>
-                        {
-                            pollingCompleted.SetResult(true);
-                            return new TaskCompletionSource<QueryResult<KVPair[]>>().Task;
-                        });
-                _parser
-                    .Setup(cp => cp.Parse(It.IsAny<MemoryStream>()))
-                    .Returns(new Dictionary<string, string> { { "Key", "Test" } });
-
-                _provider.Load();
-
-                await pollingCompleted.Task;
-
-                _provider.TryGet("Key", out _).Should().BeTrue();
-            }
-
-            [Fact]
-            private void ShouldNotReloadWhenPolling()
-            {
-                _source.Optional = true;
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(new QueryResult<KVPair[]> { LastIndex = 13, StatusCode = HttpStatusCode.OK });
-
-                _provider.Load();
-                _provider.Load();
-
-                _kvEndpoint.Verify(
-                    kv =>
-                        kv.List(
-                            "Test",
-                            It.Is<QueryOptions>(options => options.WaitIndex == 0),
-                            It.IsAny<CancellationToken>()),
-                    Times.Once);
-            }
-
-            [Fact]
-            private async Task ShouldReloadConfigWhenDataInConsulHasChanged()
-            {
-                var reload = new TaskCompletionSource<bool>();
-                _provider
-                    .GetReloadToken()
-                    .RegisterChangeCallback(_ => reload.TrySetResult(true), new object());
-                _kvEndpoint
-                    .SetupSequence(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(
-                        new QueryResult<KVPair[]>
-                        {
-                            LastIndex = 12,
-                            Response = new[]
-                            {
-                                new KVPair("Test") { Value = new List<byte> { 1 }.ToArray() }
-                            },
-                            StatusCode = HttpStatusCode.OK
-                        })
-                    .ReturnsAsync(
-                        new QueryResult<KVPair[]>
-                        {
-                            LastIndex = 13,
-                            Response = new[]
-                            {
-                                new KVPair("Test") { Value = new List<byte> { 1 }.ToArray() }
-                            },
-                            StatusCode = HttpStatusCode.OK
-                        })
-                    .Returns(new TaskCompletionSource<QueryResult<KVPair[]>>().Task);
-                _parser
-                    .SetupSequence(p => p.Parse(It.IsAny<Stream>()))
-                    .Returns(new Dictionary<string, string> { { "Key", "Test" } })
-                    .Returns(new Dictionary<string, string> { { "Key", "Test2" } });
-
-                _provider.Load();
-
-                await reload.Task;
-
-                _provider.TryGet("Key", out var value);
-                value.Should().Be("Test2");
-            }
-
-            [Fact]
-            private async Task ShouldResetConsecutiveFailureCountAfterASuccessfulPoll()
-            {
-                var exceptionContexts = new List<ConsulWatchExceptionContext>();
-                _source.Optional = true;
-                _source.OnWatchException = ctx =>
-                {
-                    exceptionContexts.Add(ctx);
-                    return TimeSpan.Zero;
-                };
-
-                var pollingCompleted = new TaskCompletionSource<bool>();
-
-                var exception1 = new Exception("Error during watch 1.");
-                var exception2 = new Exception("Error during watch 2.");
-                _kvEndpoint
-                    .SetupSequence(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(new QueryResult<KVPair[]> { LastIndex = 13, StatusCode = HttpStatusCode.OK })
-                    .ThrowsAsync(exception1)
-                    .ReturnsAsync(new QueryResult<KVPair[]> { LastIndex = 13, StatusCode = HttpStatusCode.OK })
-                    .ThrowsAsync(exception2)
-                    .Returns(
-                        () =>
-                        {
-                            pollingCompleted.SetResult(true);
-                            return new TaskCompletionSource<QueryResult<KVPair[]>>().Task;
-                        });
-
-                _provider.Load();
-
-                await pollingCompleted.Task;
-
-                exceptionContexts
-                    .Should()
-                    .BeEquivalentTo(
-                        new List<ConsulWatchExceptionContext>
-                        {
-                            new ConsulWatchExceptionContext(exception1, 1, _source),
-                            new ConsulWatchExceptionContext(exception2, 1, _source)
-                        });
-            }
-
-            [Fact]
-            private async Task ShouldResetLastIndexWhenItGoesBackwards()
-            {
-                _source.Optional = true;
-                var queryOptions = new List<QueryOptions>();
-                var pollingCompleted = new TaskCompletionSource<bool>();
-
-                var results = new Queue<QueryResult<KVPair[]>>(
-                    new List<QueryResult<KVPair[]>>
+                    Interlocked.Increment(ref expectedKvCalls);
+                    if (token.CanBeCanceled)
                     {
-                        new QueryResult<KVPair[]> { LastIndex = 13, StatusCode = HttpStatusCode.OK },
-                        new QueryResult<KVPair[]> { LastIndex = 12, StatusCode = HttpStatusCode.OK }
-                    });
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .Returns<string, QueryOptions, CancellationToken>(
-                        (_, options, __) =>
-                        {
-                            queryOptions.Add(options);
-                            if (results.TryDequeue(out var result))
-                            {
-                                return Task.FromResult(result);
-                            }
+                        token.Register(() => pollingCancelled.TrySetResult(true));
+                    }
+                }
 
-                            pollingCompleted.SetResult(true);
-                            return new TaskCompletionSource<QueryResult<KVPair[]>>().Task;
-                        });
+                return token.IsCancellationRequested
+                    ? Task.FromCanceled<QueryResult<KVPair[]>>(token)
+                    : Task.Delay(5).ContinueWith(_ => new QueryResult<KVPair[]> { StatusCode = HttpStatusCode.OK });
+            });
 
-                _provider.Load();
+            _provider.Load();
 
-                await pollingCompleted.Task;
+            // allow polling loop to spin up
+            await Task.Delay(25);
 
-                queryOptions
-                    .Should()
-                    .BeEquivalentTo(
-                        new List<QueryOptions>
-                        {
-                            new QueryOptions { WaitIndex = 0, WaitTime = _source.PollWaitTime },
-                            new QueryOptions { WaitIndex = 13, WaitTime = _source.PollWaitTime },
-                            new QueryOptions { WaitIndex = 0, WaitTime = _source.PollWaitTime }
-                        });
-            }
+            _provider.Dispose();
 
-            [Fact]
-            private async Task ShouldSetLastIndexToOneWhenConsulReturnsIndexNotGreaterThanZero()
-            {
-                _source.Optional = true;
-                var queryOptions = new List<QueryOptions>();
-                var pollingCompleted = new TaskCompletionSource<bool>();
+            await pollingCancelled.Task;
 
-                var results = new Queue<QueryResult<KVPair[]>>(
-                    new List<QueryResult<KVPair[]>>
-                    {
-                        new QueryResult<KVPair[]> { LastIndex = 13, StatusCode = HttpStatusCode.OK },
-                        new QueryResult<KVPair[]> { LastIndex = 0, StatusCode = HttpStatusCode.OK },
-                        new QueryResult<KVPair[]> { LastIndex = 0, StatusCode = HttpStatusCode.OK }
-                    });
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .Returns<string, QueryOptions, CancellationToken>(
-                        (_, options, __) =>
-                        {
-                            queryOptions.Add(options);
-                            if (results.TryDequeue(out var result))
-                            {
-                                return Task.FromResult(result);
-                            }
-
-                            pollingCompleted.SetResult(true);
-                            return new TaskCompletionSource<QueryResult<KVPair[]>>().Task;
-                        });
-
-                _provider.Load();
-
-                await pollingCompleted.Task;
-
-                queryOptions
-                    .Should()
-                    .BeEquivalentTo(
-                        new List<QueryOptions>
-                        {
-                            new QueryOptions { WaitIndex = 0, WaitTime = _source.PollWaitTime },
-                            new QueryOptions { WaitIndex = 13, WaitTime = _source.PollWaitTime },
-                            new QueryOptions { WaitIndex = 1, WaitTime = _source.PollWaitTime },
-                            new QueryOptions { WaitIndex = 1, WaitTime = _source.PollWaitTime }
-                        });
-            }
-
-            [Fact]
-            private async Task ShouldWaitForChangesAfterInitialLoad()
-            {
-                _source.Optional = true;
-                var queryOptions = new List<QueryOptions>();
-                var pollingCompleted = new TaskCompletionSource<bool>();
-
-                var results = new Queue<QueryResult<KVPair[]>>(
-                    new List<QueryResult<KVPair[]>>
-                    {
-                        new QueryResult<KVPair[]> { LastIndex = 13, StatusCode = HttpStatusCode.OK }
-                    });
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .Returns<string, QueryOptions, CancellationToken>(
-                        (_, options, __) =>
-                        {
-                            queryOptions.Add(options);
-                            if (results.TryDequeue(out var result))
-                            {
-                                return Task.FromResult(result);
-                            }
-
-                            pollingCompleted.SetResult(true);
-                            return new TaskCompletionSource<QueryResult<KVPair[]>>().Task;
-                        });
-
-                _provider.Load();
-
-                await pollingCompleted.Task;
-
-                queryOptions
-                    .Should()
-                    .BeEquivalentTo(
-                        new List<QueryOptions>
-                        {
-                            new QueryOptions { WaitIndex = 0, WaitTime = _source.PollWaitTime },
-                            new QueryOptions { WaitIndex = 13, WaitTime = _source.PollWaitTime }
-                        });
-            }
-
-            [Fact]
-            private async Task ShouldWatchForChangesIfSourceReloadOnChangesIsTrue()
-            {
-                var pollingCompleted = new TaskCompletionSource<bool>();
-                _source.Optional = true;
-                _kvEndpoint
-                    .SetupSequence(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(new QueryResult<KVPair[]> { StatusCode = HttpStatusCode.OK })
-                    .Returns(
-                        () =>
-                        {
-                            pollingCompleted.SetResult(true);
-                            return new TaskCompletionSource<QueryResult<KVPair[]>>().Task;
-                        });
-
-                _provider.Load();
-
-                await pollingCompleted.Task;
-
-                _kvEndpoint.Verify(
-                    kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()),
-                    Times.Exactly(2));
-            }
+            // One additional call to the KV List endpoint can be made, depending on when the loop is interrupted.
+            VerifyKvListCalled(Times.Between(expectedKvCalls, expectedKvCalls + 1));
         }
 
-        public sealed class CustomizeConvertConsulKVPairToConfig : ConsulConfigurationProviderTests
+        [Test]
+        public async Task ShouldNotThrowOnMultipleDisposeCalls()
         {
-            public CustomizeConvertConsulKVPairToConfig()
+            _source.ReloadOnChange = true;
+            _source.Optional = true;
+            SetupKvList((_, _) => Result(HttpStatusCode.OK));
+
+            _provider.Load();
+            _provider.Dispose();
+
+            await Assert.That(() => _provider.Dispose()).ThrowsNothing();
+        }
+    }
+
+    public sealed class DoNotReloadOnChange : ConsulConfigurationProviderTests
+    {
+        public DoNotReloadOnChange()
+        {
+            _source.ReloadOnChange = false;
+        }
+
+        [Test]
+        public async Task ShouldCallLoadExceptionWhenConsulReturnsBadRequest()
+        {
+            var calledOnLoadException = false;
+            _source.OnLoadException = ctx =>
             {
-                _source.ReloadOnChange = false;
-            }
+                ctx.Ignore = true;
+                calledOnLoadException = true;
+            };
+            SetupKvList((_, _) => Result(HttpStatusCode.BadRequest));
 
-            [Fact]
-            private void ShouldSetData()
+            _provider.Load();
+
+            await Assert.That(calledOnLoadException).IsTrue();
+        }
+
+        [Test]
+        public async Task ShouldCallOnLoadExceptionActionWhenLoadingThrows()
+        {
+            var calledOnLoadException = false;
+            SetupKvList((_, _) => Task.FromException<QueryResult<KVPair[]>>(new Exception()));
+            _source.OnLoadException = ctx =>
             {
-                _parser
-                  .Setup(cp => cp.Parse(It.IsAny<MemoryStream>()))
-                  .Throws(new Exception("Should not get here..."));
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(
-                        new QueryResult<KVPair[]>
-                        {
-                            Response = new[]
-                            {
-                                new KVPair("Test/key__with__double__underscores") { Value = Encoding.UTF8.GetBytes("Value") }
-                            },
-                            StatusCode = HttpStatusCode.OK
-                        });
+                ctx.Ignore = true;
+                calledOnLoadException = true;
+            };
 
-                _source.ConvertConsulKVPairToConfig = kvPair =>
-                {
-                    var normalizedKey = kvPair.Key
-                      .Replace("__", ":")
-                      .Replace(_source.KeyToRemove, string.Empty)
-                      .Trim('/');
+            _provider.Load();
 
-                    using Stream valueStream = new MemoryStream(kvPair.Value);
-                    using var streamReader = new StreamReader(valueStream);
-                    var parsedValue = streamReader.ReadToEnd();
+            await Assert.That(calledOnLoadException).IsTrue();
+        }
 
-                    return new Dictionary<string, string>()
-                    {
-                        { normalizedKey, parsedValue }
-                    };
-                };
+        [Test]
+        public async Task ShouldHaveEmptyDataWhenConfigDoesNotExistAndIsOptional()
+        {
+            _source.Optional = true;
+            SetupKvList((_, _) => Result(HttpStatusCode.NotFound));
 
-                _provider.Load();
+            _provider.Load();
 
-                _provider.TryGet("key:with:double:underscores", out var value);
-                value.Should().Be("Value");
-            }
+            await Assert.That(_provider.GetChildKeys([], string.Empty)).IsEmpty();
+        }
 
-            [Fact]
-            private void ShouldSetDataUsingDefinedParser()
+        [Test]
+        public async Task ShouldNotMakeABlockingCall()
+        {
+            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string> { { "Key", "Value" } });
+            SetupKvList((_, _) => Result(HttpStatusCode.OK, 1234, OneByteValue()));
+
+            _provider.Load();
+            _provider.Load();
+
+            await Assert.That(RecordedOptions()).IsEquivalentTo([Options(0), Options(0)]);
+        }
+
+        [Test]
+        public async Task ShouldNotThrowExceptionIfOnLoadExceptionIsSetToIgnore()
+        {
+            _source.OnLoadException = ctx => ctx.Ignore = true;
+            SetupKvList((_, _) =>
+                Task.FromException<QueryResult<KVPair[]>>(new Exception("Failed to load from Consul agent")));
+
+            await Assert.That(() => _provider.Load()).ThrowsNothing();
+        }
+
+        [Test]
+        public async Task ShouldReloadWhenNotPolling()
+        {
+            _source.Optional = true;
+            SetupKvList((_, _) => Result(HttpStatusCode.NotFound));
+
+            _provider.Load();
+            _provider.Load();
+
+            VerifyKvListCalled(Times.Exactly(2));
+            await Task.CompletedTask;
+        }
+
+        [Test]
+        public async Task ShouldSetData()
+        {
+            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string> { { "Key", "Value" } });
+            SetupKvList((_, _) => Result(HttpStatusCode.OK, response: OneByteValue()));
+
+            _provider.Load();
+
+            _provider.TryGet("Key", out var value);
+            await Assert.That(value).IsEqualTo("Value");
+        }
+
+        [Test]
+        public async Task ShouldSetLoadExceptionContextWhenExceptionDuringLoad()
+        {
+            ConsulLoadExceptionContext? exceptionContext = null;
+            var exception = new Exception("Failed to load from Consul agent");
+            SetupKvList((_, _) => Task.FromException<QueryResult<KVPair[]>>(exception));
+            _source.OnLoadException = ctx =>
             {
-                _parser
-                  .Setup(cp => cp.Parse(It.IsAny<MemoryStream>()))
-                  .Returns(new Dictionary<string, string> { { string.Empty, "Value" } });
-                _kvEndpoint
-                    .Setup(kv => kv.List("Test", It.IsAny<QueryOptions>(), It.IsAny<CancellationToken>()))
-                    .ReturnsAsync(
-                        new QueryResult<KVPair[]>
-                        {
-                            Response = new[]
-                            {
-                                new KVPair("Test/key__with__double__underscores") { Value = Encoding.UTF8.GetBytes("Value") }
-                            },
-                            StatusCode = HttpStatusCode.OK
-                        });
+                ctx.Ignore = true;
+                exceptionContext = ctx;
+            };
 
-                _source.ConvertConsulKVPairToConfig = kvPair =>
-                {
-                    var normalizedKey = kvPair.Key
-                      .Replace("__", ":")
-                      .Replace(_source.KeyToRemove, string.Empty)
-                      .Trim('/');
+            _provider.Load();
 
-                    using Stream valueStream = new MemoryStream(kvPair.Value);
-                    var parsedPairs = _source.Parser.Parse(valueStream);
-                    return parsedPairs.Select(parsedPair => new KeyValuePair<string, string>(
-                        $"{normalizedKey}/{parsedPair.Key}".Trim('/'),
-                        parsedPair.Value)).ToDictionary(pair => pair.Key, pair => pair.Value);
-                };
+            await Assert.That(exceptionContext).IsNotNull();
+            await Assert.That(exceptionContext!.Source).IsSameReferenceAs(_source);
+            await Assert.That(exceptionContext.Exception).IsSameReferenceAs(exception);
+            await Assert.That(exceptionContext.Ignore).IsTrue();
+        }
 
-                _provider.Load();
+        [Test]
+        public async Task ShouldThrowExceptionIfNotIgnoredByClient()
+        {
+            _source.OnLoadException = ctx => ctx.Ignore = false;
+            SetupKvList((_, _) => Task.FromException<QueryResult<KVPair[]>>(new Exception("Error")));
 
-                _provider.TryGet("key:with:double:underscores", out var value);
-                value.Should().Be("Value");
-            }
+            await Assert.That(() => _provider.Load()).Throws<Exception>().WithMessage("Error");
+        }
+
+        [Test]
+        public async Task ShouldThrowWhenConfigDoesNotExistAndIsNotOptional()
+        {
+            _source.Optional = false;
+            _source.OnLoadException = ctx => ctx.Ignore = false;
+            SetupKvList((_, _) => Result(HttpStatusCode.NotFound));
+
+            await Assert.That(() => _provider.Load())
+                .Throws<Exception>()
+                .WithMessage("The configuration for key Test was not found and is not optional.");
+        }
+    }
+
+    public sealed class ReloadOnChange : ConsulConfigurationProviderTests
+    {
+        public ReloadOnChange()
+        {
+            _source.ReloadOnChange = true;
+        }
+
+        [Test]
+        public async Task ShouldCallOnWatchExceptionWithCountOfConsecutiveFailures()
+        {
+            var exceptionContexts = new List<ConsulWatchExceptionContext>();
+            _source.Optional = true;
+            _source.OnWatchException = ctx =>
+            {
+                exceptionContexts.Add(ctx);
+                return TimeSpan.Zero;
+            };
+            var pollingCompleted = new TaskCompletionSource<bool>();
+            var exception1 = new Exception("Error during watch 1.");
+            var exception2 = new Exception("Error during watch 2.");
+            SetupKvListSequence(
+                pollingCompleted,
+                () => Result(HttpStatusCode.OK, 13),
+                () => Task.FromException<QueryResult<KVPair[]>>(exception1),
+                () => Task.FromException<QueryResult<KVPair[]>>(exception2));
+
+            _provider.Load();
+
+            await pollingCompleted.Task;
+
+            await Assert.That(exceptionContexts.Select(c => (c.Exception, c.ConsecutiveFailureCount, c.Source)))
+                .IsEquivalentTo([(exception1, 1, _source), (exception2, 2, _source)]);
+        }
+
+        [Test]
+        public async Task ShouldNotOverwriteNonOptionalConfigIfDoesNotExist()
+        {
+            var pollingCompleted = new TaskCompletionSource<bool>();
+            _source.Optional = false;
+            SetupKvListSequence(
+                pollingCompleted,
+                () => Result(HttpStatusCode.OK, response: OneByteValue()),
+                () => Result(HttpStatusCode.NotFound));
+            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string> { { "Key", "Test" } });
+
+            _provider.Load();
+
+            await pollingCompleted.Task;
+
+            await Assert.That(_provider.TryGet("Key", out _)).IsTrue();
+        }
+
+        [Test]
+        public async Task ShouldNotReloadWhenPolling()
+        {
+            _source.Optional = true;
+            SetupKvList((_, _) => Result(HttpStatusCode.OK, 13));
+
+            _provider.Load();
+            _provider.Load();
+
+            _kvEndpoint
+                .List("Test", options => options.WaitIndex == 0, Any<CancellationToken>())
+                .WasCalled(Times.Once);
+            await Task.CompletedTask;
+        }
+
+        [Test]
+        public async Task ShouldReloadConfigWhenDataInConsulHasChanged()
+        {
+            var reload = new TaskCompletionSource<bool>();
+            _provider
+                .GetReloadToken()
+                .RegisterChangeCallback(_ => reload.TrySetResult(true), new object());
+            SetupKvListSequence(
+                new TaskCompletionSource<bool>(),
+                () => Result(HttpStatusCode.OK, 12, OneByteValue()),
+                () => Result(HttpStatusCode.OK, 13, OneByteValue()));
+            var parsed = new Queue<Dictionary<string, string>>(
+            [
+                new Dictionary<string, string> { { "Key", "Test" } },
+                new Dictionary<string, string> { { "Key", "Test2" } }
+            ]);
+            _parser.Parse(Any<Stream>()).Returns(() => parsed.Dequeue());
+
+            _provider.Load();
+
+            await reload.Task;
+
+            _provider.TryGet("Key", out var value);
+            await Assert.That(value).IsEqualTo("Test2");
+        }
+
+        [Test]
+        public async Task ShouldResetConsecutiveFailureCountAfterASuccessfulPoll()
+        {
+            var exceptionContexts = new List<ConsulWatchExceptionContext>();
+            _source.Optional = true;
+            _source.OnWatchException = ctx =>
+            {
+                exceptionContexts.Add(ctx);
+                return TimeSpan.Zero;
+            };
+            var pollingCompleted = new TaskCompletionSource<bool>();
+            var exception1 = new Exception("Error during watch 1.");
+            var exception2 = new Exception("Error during watch 2.");
+            SetupKvListSequence(
+                pollingCompleted,
+                () => Result(HttpStatusCode.OK, 13),
+                () => Task.FromException<QueryResult<KVPair[]>>(exception1),
+                () => Result(HttpStatusCode.OK, 13),
+                () => Task.FromException<QueryResult<KVPair[]>>(exception2));
+
+            _provider.Load();
+
+            await pollingCompleted.Task;
+
+            await Assert.That(exceptionContexts.Select(c => (c.Exception, c.ConsecutiveFailureCount, c.Source)))
+                .IsEquivalentTo([(exception1, 1, _source), (exception2, 1, _source)]);
+        }
+
+        [Test]
+        public async Task ShouldResetLastIndexWhenItGoesBackwards()
+        {
+            _source.Optional = true;
+            var pollingCompleted = new TaskCompletionSource<bool>();
+            SetupKvListSequence(
+                pollingCompleted,
+                () => Result(HttpStatusCode.OK, 13),
+                () => Result(HttpStatusCode.OK, 12));
+
+            _provider.Load();
+
+            await pollingCompleted.Task;
+
+            await Assert.That(RecordedOptions()).IsEquivalentTo([Options(0), Options(13), Options(0)]);
+        }
+
+        [Test]
+        public async Task ShouldSetLastIndexToOneWhenConsulReturnsIndexNotGreaterThanZero()
+        {
+            _source.Optional = true;
+            var pollingCompleted = new TaskCompletionSource<bool>();
+            SetupKvListSequence(
+                pollingCompleted,
+                () => Result(HttpStatusCode.OK, 13),
+                () => Result(HttpStatusCode.OK, 0),
+                () => Result(HttpStatusCode.OK, 0));
+
+            _provider.Load();
+
+            await pollingCompleted.Task;
+
+            await Assert.That(RecordedOptions()).IsEquivalentTo([Options(0), Options(13), Options(1), Options(1)]);
+        }
+
+        [Test]
+        public async Task ShouldWaitForChangesAfterInitialLoad()
+        {
+            _source.Optional = true;
+            var pollingCompleted = new TaskCompletionSource<bool>();
+            SetupKvListSequence(pollingCompleted, () => Result(HttpStatusCode.OK, 13));
+
+            _provider.Load();
+
+            await pollingCompleted.Task;
+
+            await Assert.That(RecordedOptions()).IsEquivalentTo([Options(0), Options(13)]);
+        }
+
+        [Test]
+        public async Task ShouldWatchForChangesIfSourceReloadOnChangesIsTrue()
+        {
+            var pollingCompleted = new TaskCompletionSource<bool>();
+            _source.Optional = true;
+            SetupKvListSequence(pollingCompleted, () => Result(HttpStatusCode.OK));
+
+            _provider.Load();
+
+            await pollingCompleted.Task;
+
+            VerifyKvListCalled(Times.Exactly(2));
+        }
+    }
+
+    public sealed class CustomizeConvertConsulKVPairToConfig : ConsulConfigurationProviderTests
+    {
+        public CustomizeConvertConsulKVPairToConfig()
+        {
+            _source.ReloadOnChange = false;
+        }
+
+        [Test]
+        public async Task ShouldSetData()
+        {
+            _parser.Parse(Any<Stream>()).Throws(new Exception("Should not get here..."));
+            SetupKvList((_, _) => Result(
+                HttpStatusCode.OK,
+                response: [new KVPair("Test/key__with__double__underscores") { Value = Encoding.UTF8.GetBytes("Value") }]));
+            _source.ConvertConsulKVPairToConfig = kvPair =>
+            {
+                var normalizedKey = kvPair.Key
+                    .Replace("__", ":")
+                    .Replace(_source.KeyToRemove, string.Empty)
+                    .Trim('/');
+
+                using Stream valueStream = new MemoryStream(kvPair.Value);
+                using var streamReader = new StreamReader(valueStream);
+                var parsedValue = streamReader.ReadToEnd();
+
+                return new Dictionary<string, string> { { normalizedKey, parsedValue } };
+            };
+
+            _provider.Load();
+
+            _provider.TryGet("key:with:double:underscores", out var value);
+            await Assert.That(value).IsEqualTo("Value");
+        }
+
+        [Test]
+        public async Task ShouldSetDataUsingDefinedParser()
+        {
+            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string> { { string.Empty, "Value" } });
+            SetupKvList((_, _) => Result(
+                HttpStatusCode.OK,
+                response: [new KVPair("Test/key__with__double__underscores") { Value = Encoding.UTF8.GetBytes("Value") }]));
+            _source.ConvertConsulKVPairToConfig = kvPair =>
+            {
+                var normalizedKey = kvPair.Key
+                    .Replace("__", ":")
+                    .Replace(_source.KeyToRemove, string.Empty)
+                    .Trim('/');
+
+                using Stream valueStream = new MemoryStream(kvPair.Value);
+                return _source.Parser
+                    .Parse(valueStream)
+                    .ToDictionary(pair => $"{normalizedKey}/{pair.Key}".Trim('/'), pair => pair.Value);
+            };
+
+            _provider.Load();
+
+            _provider.TryGet("key:with:double:underscores", out var value);
+            await Assert.That(value).IsEqualTo("Value");
         }
     }
 }

@@ -1,30 +1,24 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
-using FluentAssertions;
-using Xunit;
+using System.Threading.Tasks;
 
-namespace Winton.Extensions.Configuration.Consul.Parsers
+namespace Winton.Extensions.Configuration.Consul.Parsers;
+
+public class SimpleConfigurationParserTests
 {
-    public class SimpleConfigurationParserTests
+    private readonly SimpleConfigurationParser _parser = new();
+
+    public sealed class Parse : SimpleConfigurationParserTests
     {
-        private readonly SimpleConfigurationParser _parser;
-
-        public SimpleConfigurationParserTests()
+        [Test]
+        public async Task ShouldParseSimpleValueFromStream()
         {
-            _parser = new SimpleConfigurationParser();
-        }
+            using Stream stream = new MemoryStream(Encoding.UTF8.GetBytes("value"));
 
-        public sealed class Parse : SimpleConfigurationParserTests
-        {
-            [Fact]
-            private void ShouldParseSimpleValueFromStream()
-            {
-                using Stream stream = new MemoryStream(Encoding.UTF8.GetBytes("value"));
-                var result = _parser.Parse(stream);
+            var result = _parser.Parse(stream);
 
-                result.Should().BeEquivalentTo(new Dictionary<string, string> { { string.Empty, "value" } });
-            }
+            await Assert.That(result).IsEquivalentTo(new Dictionary<string, string> { { string.Empty, "value" } });
         }
     }
 }
