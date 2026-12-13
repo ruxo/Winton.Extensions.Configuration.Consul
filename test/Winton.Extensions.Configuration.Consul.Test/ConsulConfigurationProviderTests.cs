@@ -225,7 +225,7 @@ public class ConsulConfigurationProviderTests
         [Test]
         public async Task ShouldNotMakeABlockingCall()
         {
-            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string> { { "Key", "Value" } });
+            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string?> { { "Key", "Value" } });
             SetupKvList((_, _) => Result(HttpStatusCode.OK, 1234, OneByteValue()));
 
             _provider.Load();
@@ -260,7 +260,7 @@ public class ConsulConfigurationProviderTests
         [Test]
         public async Task ShouldSetData()
         {
-            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string> { { "Key", "Value" } });
+            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string?> { { "Key", "Value" } });
             SetupKvList((_, _) => Result(HttpStatusCode.OK, response: OneByteValue()));
 
             _provider.Load();
@@ -354,7 +354,7 @@ public class ConsulConfigurationProviderTests
                 pollingCompleted,
                 () => Result(HttpStatusCode.OK, response: OneByteValue()),
                 () => Result(HttpStatusCode.NotFound));
-            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string> { { "Key", "Test" } });
+            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string?> { { "Key", "Test" } });
 
             _provider.Load();
 
@@ -389,10 +389,10 @@ public class ConsulConfigurationProviderTests
                 new TaskCompletionSource<bool>(),
                 () => Result(HttpStatusCode.OK, 12, OneByteValue()),
                 () => Result(HttpStatusCode.OK, 13, OneByteValue()));
-            var parsed = new Queue<Dictionary<string, string>>(
+            var parsed = new Queue<Dictionary<string, string?>>(
             [
-                new Dictionary<string, string> { { "Key", "Test" } },
-                new Dictionary<string, string> { { "Key", "Test2" } }
+                new Dictionary<string, string?> { { "Key", "Test" } },
+                new Dictionary<string, string?> { { "Key", "Test2" } }
             ]);
             _parser.Parse(Any<Stream>()).Returns(() => parsed.Dequeue());
 
@@ -521,7 +521,7 @@ public class ConsulConfigurationProviderTests
                 using var streamReader = new StreamReader(valueStream);
                 var parsedValue = streamReader.ReadToEnd();
 
-                return new Dictionary<string, string> { { normalizedKey, parsedValue } };
+                return new Dictionary<string, string?> { { normalizedKey, parsedValue } };
             };
 
             _provider.Load();
@@ -533,7 +533,7 @@ public class ConsulConfigurationProviderTests
         [Test]
         public async Task ShouldSetDataUsingDefinedParser()
         {
-            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string> { { string.Empty, "Value" } });
+            _parser.Parse(Any<Stream>()).Returns(new Dictionary<string, string?> { { string.Empty, "Value" } });
             SetupKvList((_, _) => Result(
                 HttpStatusCode.OK,
                 response: [new KVPair("Test/key__with__double__underscores") { Value = Encoding.UTF8.GetBytes("Value") }]));

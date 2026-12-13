@@ -22,6 +22,9 @@ namespace Winton.Extensions.Configuration.Consul.Parsers
         .AddJsonArrayStream(stream)
         .Build()
         .AsEnumerable()
+        // AsEnumerable also yields every section (e.g. "parent" for "parent:child") with a null value; keep leaf values only.
+        // A JSON null leaf is stored as an empty string, so it is not dropped here.
+        .Where(pair => pair.Value is not null)
         .ToDictionary(pair => pair.Key, pair => pair.Value);
     }
   }

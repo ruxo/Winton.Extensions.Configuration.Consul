@@ -16,72 +16,72 @@ public class KVPairExtensionsTests
     {
         private readonly Mock<IConfigurationParser> _parserMock = IConfigurationParser.Mock(MockBehavior.Strict);
 
-        public static IEnumerable<Func<(string RootKey, string KvPairKey, Dictionary<string, string> ParsedConfig, KeyValuePair<string, string>[] Expected)>>
+        public static IEnumerable<Func<(string RootKey, string KvPairKey, Dictionary<string, string?> ParsedConfig, KeyValuePair<string, string?>[] Expected)>>
             ConvertConsulKVPairToConfigTestCases()
         {
             yield return () => (
                 "rootKey",
                 "rootKey",
-                new Dictionary<string, string> { { "Key", "value" } },
-                [new KeyValuePair<string, string>("Key", "value")]);
+                new Dictionary<string, string?> { { "Key", "value" } },
+                [new KeyValuePair<string, string?>("Key", "value")]);
             yield return () => (
                 "rootKey",
                 "rootKey/",
-                new Dictionary<string, string> { { "Key", "value" } },
-                [new KeyValuePair<string, string>("Key", "value")]);
+                new Dictionary<string, string?> { { "Key", "value" } },
+                [new KeyValuePair<string, string?>("Key", "value")]);
             yield return () => (
                 "rootKey",
                 "rootKey/Key",
-                new Dictionary<string, string> { { string.Empty, "value" } },
-                [new KeyValuePair<string, string>("Key", "value")]);
+                new Dictionary<string, string?> { { string.Empty, "value" } },
+                [new KeyValuePair<string, string?>("Key", "value")]);
             yield return () => (
                 "RootKey/Settings",
                 "RootKey/Settings/Root/",
-                new Dictionary<string, string> { { "Key", "value" } },
-                [new KeyValuePair<string, string>("Root:Key", "value")]);
+                new Dictionary<string, string?> { { "Key", "value" } },
+                [new KeyValuePair<string, string?>("Root:Key", "value")]);
             yield return () => (
                 "rootKey",
                 "rootKey",
-                new Dictionary<string, string> { { "Section:Property", "value" } },
-                [new KeyValuePair<string, string>("Section:Property", "value")]);
+                new Dictionary<string, string?> { { "Section:Property", "value" } },
+                [new KeyValuePair<string, string?>("Section:Property", "value")]);
             yield return () => (
                 "rootKey",
                 "rootKey/Section",
-                new Dictionary<string, string> { { "SubSection:Property", "value" } },
-                [new KeyValuePair<string, string>("Section:SubSection:Property", "value")]);
+                new Dictionary<string, string?> { { "SubSection:Property", "value" } },
+                [new KeyValuePair<string, string?>("Section:SubSection:Property", "value")]);
             yield return () => (
                 "rootKey",
                 "rootKey/Section/SubSection",
-                new Dictionary<string, string> { { "Property", "value" } },
-                [new KeyValuePair<string, string>("Section:SubSection:Property", "value")]);
+                new Dictionary<string, string?> { { "Property", "value" } },
+                [new KeyValuePair<string, string?>("Section:SubSection:Property", "value")]);
             yield return () => (
                 "rootKey",
                 "rootKey/Section/SubSection",
-                new Dictionary<string, string> { { "Property", "1" }, { "AnotherSubSection:Property", "2" } },
+                new Dictionary<string, string?> { { "Property", "1" }, { "AnotherSubSection:Property", "2" } },
                 [
-                    new KeyValuePair<string, string>("Section:SubSection:Property", "1"),
-                    new KeyValuePair<string, string>("Section:SubSection:AnotherSubSection:Property", "2")
+                    new KeyValuePair<string, string?>("Section:SubSection:Property", "1"),
+                    new KeyValuePair<string, string?>("Section:SubSection:AnotherSubSection:Property", "2")
                 ]);
             yield return () => (
                 "path/to/rootKey",
                 "path/to/rootKey",
-                new Dictionary<string, string> { { "Key", "value" } },
-                [new KeyValuePair<string, string>("Key", "value")]);
+                new Dictionary<string, string?> { { "Key", "value" } },
+                [new KeyValuePair<string, string?>("Key", "value")]);
             yield return () => (
                 "path/to/rootKey",
                 "path/to/rootKey/",
-                new Dictionary<string, string> { { "Key", "value" } },
-                [new KeyValuePair<string, string>("Key", "value")]);
+                new Dictionary<string, string?> { { "Key", "value" } },
+                [new KeyValuePair<string, string?>("Key", "value")]);
             yield return () => (
                 "path/to/rootKey",
                 "path/to/rootKey/Section",
-                new Dictionary<string, string> { { "Key", "value" } },
-                [new KeyValuePair<string, string>("Section:Key", "value")]);
+                new Dictionary<string, string?> { { "Key", "value" } },
+                [new KeyValuePair<string, string?>("Section:Key", "value")]);
             yield return () => (
                 string.Empty,
                 "Root/Section",
-                new Dictionary<string, string> { { "JsonKey/With/Slash", "value" } },
-                [new KeyValuePair<string, string>("Root:Section:JsonKey/With/Slash", "value")]);
+                new Dictionary<string, string?> { { "JsonKey/With/Slash", "value" } },
+                [new KeyValuePair<string, string?>("Root:Section:JsonKey/With/Slash", "value")]);
         }
 
         [Test]
@@ -89,8 +89,8 @@ public class KVPairExtensionsTests
         public async Task ShouldConvertKVPairToConfigCorrectly(
             string rootKey,
             string kvPairKey,
-            Dictionary<string, string> parsedConfig,
-            KeyValuePair<string, string>[] expected)
+            Dictionary<string, string?> parsedConfig,
+            KeyValuePair<string, string?>[] expected)
         {
             _parserMock.Parse(Any<Stream>()).Returns(parsedConfig);
             var kvPair = new KVPair(kvPairKey) { Value = [1] };
@@ -103,7 +103,7 @@ public class KVPairExtensionsTests
         [Test]
         public async Task ShouldThrowIfTheRootKeyPointsToASingleValue()
         {
-            _parserMock.Parse(Any<Stream>()).Returns(new Dictionary<string, string> { { string.Empty, "value" } });
+            _parserMock.Parse(Any<Stream>()).Returns(new Dictionary<string, string?> { { string.Empty, "value" } });
             var kvPair = new KVPair("rootKey") { Value = [1] };
 
             await Assert.That(() => kvPair.ConvertToConfig("rootKey", _parserMock.Object).ToList())

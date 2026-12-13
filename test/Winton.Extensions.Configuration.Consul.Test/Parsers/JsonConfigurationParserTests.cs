@@ -24,6 +24,10 @@ public class JsonConfigurationParserTests
             yield return () => (
                 "{\"Key/WithSlash\": \"Value\"}",
                 new Dictionary<string, string?> { { "Key/WithSlash", "Value" } });
+            yield return () => ("{\"Key\": null}", new Dictionary<string, string?> { { "Key", string.Empty } });
+            yield return () => (
+                "{\"list\": [\"a\", {\"b\": \"c\"}]}",
+                new Dictionary<string, string?> { { "list:0", "a" }, { "list:1:b", "c" } });
         }
 
         [Test]

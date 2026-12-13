@@ -63,7 +63,7 @@ public class KVPairQueryResultExtensionsTests
         {
             var result = new QueryResult<KVPair[]> { StatusCode = HttpStatusCode.OK };
 
-            var config = result.ToConfigDictionary(_ => new Dictionary<string, string> { { "key", "value" } });
+            var config = result.ToConfigDictionary(_ => new Dictionary<string, string?> { { "key", "value" } });
 
             await Assert.That(config).IsEmpty();
         }
@@ -77,7 +77,7 @@ public class KVPairQueryResultExtensionsTests
                 StatusCode = HttpStatusCode.OK
             };
 
-            var config = result.ToConfigDictionary(_ => new Dictionary<string, string> { { "key", "value" } });
+            var config = result.ToConfigDictionary(_ => new Dictionary<string, string?> { { "key", "value" } });
 
             await Assert.That(config).IsEmpty();
         }
@@ -95,7 +95,7 @@ public class KVPairQueryResultExtensionsTests
                 StatusCode = HttpStatusCode.OK
             };
 
-            var config = result.ToConfigDictionary(_ => new Dictionary<string, string> { { "kEy", "value" } });
+            var config = result.ToConfigDictionary(_ => new Dictionary<string, string?> { { "kEy", "value" } });
 
             await Assert.That(config).ContainsKey(key);
         }

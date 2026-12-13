@@ -71,7 +71,7 @@ public class ConsulConfigurationSourceTests
             var result = source.ConvertConsulKVPairToConfig(consulKVPair);
 
             await Assert.That(result)
-                .IsEquivalentTo(new Dictionary<string, string> { { "key:a", "b" }, { "key:c", "d" } });
+                .IsEquivalentTo(new Dictionary<string, string?> { { "key:a", "b" }, { "key:c", "d" } });
         }
     }
 }

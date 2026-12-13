@@ -18,7 +18,7 @@ public class SimpleConfigurationParserTests
 
             var result = _parser.Parse(stream);
 
-            await Assert.That(result).IsEquivalentTo(new Dictionary<string, string> { { string.Empty, "value" } });
+            await Assert.That(result).IsEquivalentTo(new Dictionary<string, string?> { { string.Empty, "value" } });
         }
     }
 }
